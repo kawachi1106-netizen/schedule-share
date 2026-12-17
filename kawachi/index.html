@@ -427,6 +427,7 @@
     .leave-note { font-size: 12px; color: var(--text-dim); line-height: 1.6; }
     .leave-h { font-size: 13px; font-weight: 700; margin: 16px 0 6px; }
     .leave-btn { border: 1px solid var(--border); background: var(--surface); border-radius: 7px; padding: 5px 9px; font-size: 12px; font-family: inherit; cursor: pointer; color: var(--text-secondary); }
+    .data-notice { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 950; background: rgba(30,41,59,0.92); color: #fff; font-size: 12px; padding: 8px 14px; border-radius: 999px; white-space: nowrap; pointer-events: none; }
     .history-details { font-size: 11px; color: var(--text-secondary); margin-top: 3px; line-height: 1.6; }
     .log-load-more { text-align: center; margin-top: 8px; }
 
@@ -606,6 +607,8 @@
     </div>
 
   </div>
+
+  <div id="data-notice" class="data-notice hidden"></div>
 
   <!-- Context Menu -->
   <div id="ctx-menu" class="ctx-menu">
@@ -828,7 +831,7 @@
           <hr style="border:none;border-top:1px solid var(--border);margin:16px 0">
           <div style="margin-bottom:16px">
             <h4 style="font-size:14px;margin:0 0 6px">🔄 自動バックアップ</h4>
-            <p style="font-size:12px;color:var(--text-muted);margin:0 0 8px">1時間ごとに自動でFirestoreにバックアップされます。最新24件を保持します。</p>
+            <p style="font-size:12px;color:var(--text-muted);margin:0 0 8px">1日1回、自動でFirestoreにバックアップされます。最新24件を保持します。</p>
             <div id="auto-backup-status" style="font-size:12px;color:var(--text-muted);margin-bottom:8px"></div>
             <div id="auto-backup-list" style="max-height:200px;overflow-y:auto"></div>
             <button class="btn btn-secondary btn-full" style="margin-top:8px" onclick="loadAutoBackups()">🔄 一覧を更新</button>
@@ -880,6 +883,8 @@
 
     firebase.initializeApp(firebaseConfig);
     const db = firebase.firestore();
+    // 一度読んだ内容を端末に残す（開き直しの読み込みを減らし、つながらないときも前回の内容を見られる）
+    try { db.enablePersistence({ synchronizeTabs: true }).catch(e => console.warn('端末への保存は使えません:', e.code)); } catch (e) {}
 
     // ── Constants ──
     const DAYS_JP = ["日","月","火","水","木","金","土"];
@@ -982,6 +987,7 @@
     let members = [];
     let membersReady = false;
     const membersReadyWaiters = [];
+    const memberSnapshotWaiters = []; // 端末に残した名簿も含めて、次に名簿が届いたら呼ぶ
     let events = {};
     let allEventsRaw = {};
     let currentMember = null;
@@ -995,7 +1001,6 @@
     let copyMode = false;
     let unsubMembers = null;
     let unsubEvents = null;
-    let unsubSyncEvents = null;
     let syncedEvents = {}; // Events synced from ダイヘン
     let syncMemberMap = {}; // main memberId -> kd-member name
 
@@ -1056,13 +1061,80 @@
       return formatDate(t.getFullYear(), t.getMonth(), t.getDate());
     }
 
+    // ── 予定の読み込み（v1.8〜。kd は v1.9〜） ──
+    // 全部の予定を毎回読むとデータベースの1日の無料枠を使い切るので、
+    // 2か月前からの予定だけを読み、それより前は、その月を開いたときに足して読む
+    const eventLoaders = [];
+    function createEventLoader(colName, onData) {
+      const chunks = [];
+      let from = null;
+      const loader = {
+        chunks,
+        ensureFrom(dateStr) {
+          if (from && dateStr >= from) return;
+          // 終了日の欄が無い古い予定があるので、全部の予定にある date（開始日）で絞る
+          let q = db.collection(colName).where('date', '>=', dateStr);
+          if (from) q = q.where('date', '<', from);
+          from = dateStr;
+          const chunk = { docs: [], live: false, since: Date.now() };
+          chunks.push(chunk);
+          chunk.stop = q.onSnapshot({ includeMetadataChanges: true }, snap => {
+            if (chunk.live && snap.metadata.fromCache) chunk.since = Date.now();
+            chunk.live = !snap.metadata.fromCache;
+            chunk.docs = snap.docs;
+            const all = new Map();
+            chunks.forEach(c => c.docs.forEach(d => all.set(d.id, d)));
+            onData([...all.values()]);
+            updateDataNotice();
+          }, err => {
+            console.error('Events listener error:', err);
+            chunk.live = false; chunk.since = 0;
+            updateDataNotice();
+          });
+          updateDataNotice();
+        },
+      };
+      eventLoaders.push(loader);
+      return loader;
+    }
+    function stopEventLoaders() {
+      eventLoaders.splice(0).forEach(l => l.chunks.forEach(c => c.stop()));
+    }
+    function monthStart(year, month) {
+      const d = new Date(year, month, 1);
+      return formatDate(d.getFullYear(), d.getMonth(), 1);
+    }
+    // 前の月から続く予定も出せるよう、表示する月の1か月前から読む
+    function ensureEventsForMonth(year, month) {
+      const t = new Date();
+      eventLoaders.forEach(l => {
+        l.ensureFrom(monthStart(t.getFullYear(), t.getMonth() - 2));
+        // 足りないときは3か月分まとめて足す
+        if (monthStart(year, month - 1) < monthStart(t.getFullYear(), t.getMonth() - 2)) {
+          const back = (t.getFullYear() * 12 + t.getMonth() - 2) - (year * 12 + month - 1);
+          l.ensureFrom(monthStart(t.getFullYear(), t.getMonth() - 2 - Math.ceil(back / 3) * 3));
+        }
+      });
+    }
+    let noticeTimer = null;
+    function updateDataNotice() {
+      clearTimeout(noticeTimer);
+      const el = document.getElementById('data-notice');
+      const waiting = eventLoaders.flatMap(l => l.chunks).filter(c => !c.live);
+      el.classList.toggle('hidden', waiting.length === 0 || !currentMember);
+      if (!waiting.length) return;
+      const offline = waiting.some(c => Date.now() - c.since > 10000);
+      el.textContent = offline ? '通信できません。前回までの内容を表示しています' : '予定を読み込んでいます...';
+      if (!offline) noticeTimer = setTimeout(updateDataNotice, 2000);
+    }
+
     // ── Firebase Realtime Listeners ──
     const SYNC_MEMBER_NAMES = ['川内', '小川'];
 
     function startListeners() {
       // Local Members (kd-members)
       unsubMembers = db.collection('kd-members').orderBy('createdAt')
-        .onSnapshot(snap => {
+        .onSnapshot({ includeMetadataChanges: true }, snap => {
           members = snap.docs.map(d => ({ id: d.id, ...d.data() }));
           if (!filterInitialized) {
             if (currentMember) {
@@ -1085,6 +1157,8 @@
             membersReady = true;
             membersReadyWaiters.splice(0).forEach(fn => fn());
           }
+          memberSnapshotWaiters.splice(0).forEach(fn => fn());
+          rebuildSyncedEvents();
         }, err => {
           console.error('Members listener error:', err);
           setConnStatus(false);
@@ -1127,48 +1201,55 @@
           }
         });
 
-        // Step 2: Listen to main events
-        if (unsubSyncEvents) unsubSyncEvents();
-        unsubSyncEvents = db.collection('events').onSnapshot(mainEventsSnap => {
-          syncedEvents = {};
-          mainEventsSnap.docs.forEach(d => {
-            const data = d.data();
-            if (!syncMemberMap[data.memberId]) return; // Not 川内/小川
-
-            const memberName = syncMemberMap[data.memberId];
-            // Find corresponding kd-member
-            const kdMember = members.find(m => m.name === memberName);
-            if (!kdMember) return;
-
-            const ds = data.dateStart || data.date;
-            const de = data.dateEnd || data.date || ds;
-            const evObj = {
-              id: 'sync-' + d.id,
-              _syncId: d.id,
-              _synced: true,
-              memberId: kdMember.id,
-              title: data.title || '',
-              customer: data.customer || '',
-              allDay: data.allDay !== false,
-              startTime: data.startTime || '',
-              endTime: data.endTime || '',
-              memo: data.memo ? '【ダイヘン】' + data.memo : '【ダイヘン】',
-              date: ds,
-              dateStart: ds,
-              dateEnd: de,
-            };
-
-            const range = getDateRange(ds, de);
-            range.forEach(dateKey => {
-              if (!syncedEvents[dateKey]) syncedEvents[dateKey] = [];
-              syncedEvents[dateKey].push({ ...evObj, date: dateKey });
-            });
-          });
-          renderCalendar();
-        });
+        rebuildSyncedEvents();
       });
 
+      // Step 2: Listen to main events
+      createEventLoader('events', docs => { mainEventDocs = docs; rebuildSyncedEvents(); });
+      ensureEventsForMonth(currentYear, currentMonth);
+
       setConnStatus(true);
+    }
+
+    // ダイヘンの予定のうち、川内・小川の分をこの予定表の名前に付け替える
+    let mainEventDocs = [];
+    function rebuildSyncedEvents() {
+      syncedEvents = {};
+      mainEventDocs.forEach(d => {
+        const data = d.data();
+        if (!syncMemberMap[data.memberId]) return; // Not 川内/小川
+
+        const memberName = syncMemberMap[data.memberId];
+        // Find corresponding kd-member
+        const kdMember = members.find(m => m.name === memberName);
+        if (!kdMember) return;
+
+        const ds = data.dateStart || data.date;
+        const de = data.dateEnd || data.date || ds;
+        const evObj = {
+          id: 'sync-' + d.id,
+          _syncId: d.id,
+          _synced: true,
+          memberId: kdMember.id,
+          title: data.title || '',
+          customer: data.customer || '',
+          allDay: data.allDay !== false,
+          startTime: data.startTime || '',
+          endTime: data.endTime || '',
+          memo: data.memo ? '【ダイヘン】' + data.memo : '【ダイヘン】',
+          date: ds,
+          dateStart: ds,
+          dateEnd: de,
+        };
+
+        const range = getDateRange(ds, de);
+        range.forEach(dateKey => {
+          if (!syncedEvents[dateKey]) syncedEvents[dateKey] = [];
+          syncedEvents[dateKey].push({ ...evObj, date: dateKey });
+        });
+      });
+      renderCalendar();
+      if (document.getElementById('leave-modal').classList.contains('open')) renderLeaveModal();
     }
 
     function setConnStatus(online) { /* removed */ }
@@ -1183,8 +1264,9 @@
     }
 
     // ── バージョンと更新履歴（更新のたびに先頭へ追加） ──
-    const APP_VERSION = '1.8';
+    const APP_VERSION = '1.9';
     const CHANGELOG = [
+      { version: '1.9', date: '2026-12-17', items: ["開く人が多い日に、予定表が読めなくなることがある不具合を直しました。最初に読むのは2か月前からの予定だけにし、それより前は、その月を開いたときに読みます。", "一度読んだ予定が端末に残るので、通信できないときも、前回までの内容を見られます。", "アプリ内の自動バックアップは、1時間ごとから1日1回になりました。"] },
       { version: '1.8', date: '2026-12-17', items: ["自分の年休の残日数を見られるようになりました。左のメニューの「🌴 年休の残日数・設定」を押してください。", "年休の上限日数と、集計を始める月日は、同じ画面の「設定」で入力できます。表示されるのは、ログインしている本人の分だけです。", "予定表の「休み」を、有休・半休・有休以外に分けられます。有休にした日は、自分の画面のカレンダーに「有休」と出ます。"] },
       { version: '1.7', date: '2026-12-17', items: ["自動ログインされないことがある不具合を直しました。通信が遅いときも、つながるまで待ってログインします。", "ログインし直したときに、同じ人が2人登録される不具合を直しました。登録されていない名前のときは、新しく登録する前に確認します。"] },
       { version: '1.6', date: '2026-11-04', items: ["予定を追加するときの対象メンバーを、前回選んだ人のままにできるようになりました。", "予定追加の画面で、対象メンバーの下の「次回も今回選んだメンバーで開く」にチェックを入れてください。チェックを外すと、これまでどおり自分が選ばれた状態で開きます。設定は人ごとに保存され、PCでもスマホでも同じになります。"] },
@@ -1299,6 +1381,7 @@
       document.getElementById('app').classList.remove('hidden');
       document.getElementById('loading-screen').classList.add('hidden');
       renderAll();
+      updateDataNotice();
     }
 
     function showLoginMessage(text) {
@@ -1428,11 +1511,12 @@
         document.getElementById('loading-actions').classList.remove('hidden');
       }, 8000);
       // 途中であきらめず、名簿が届くまで待つ
-      if (!membersReady) await new Promise(resolve => membersReadyWaiters.push(resolve));
+      // 名前が変わっていても入れるよう、先に ID で探す。端末に残した名簿で見つかれば、通信を待たずに入る
+      const find = () => getMember(savedId) || findMemberByName(saved);
+      while (!find() && !membersReady) await new Promise(resolve => memberSnapshotWaiters.push(resolve));
       clearTimeout(slow);
       if (autoLoginCancelled || currentMember) return;
-      // 名前が変わっていても入れるよう、先に ID で探す
-      const member = getMember(savedId) || findMemberByName(saved);
+      const member = find();
       if (member) completeLogin(member);
       else showLoginForm(`「${saved}」が名簿に見つかりませんでした。一覧から自分の名前を選んでください。`);
     }
@@ -1732,6 +1816,7 @@
 
     function prevMonth() {
       if (currentMonth === 0) { currentYear--; currentMonth = 11; } else currentMonth--;
+      ensureEventsForMonth(currentYear, currentMonth);
       renderCalendar();
     }
     function nextMonth() {
@@ -2328,13 +2413,19 @@
       const m = myLeaveMember();
       if (!m) return;
       leaveYear = leaveYearOf(m, todayStr());
+      loadLeaveYearEvents();
       renderLeaveModal();
       document.getElementById('leave-modal').classList.add('open');
     }
     function closeLeaveModal() {
       document.getElementById('leave-modal').classList.remove('open');
     }
-    function moveLeaveYear(n) { leaveYear += n; renderLeaveModal(); }
+    function moveLeaveYear(n) { leaveYear += n; loadLeaveYearEvents(); renderLeaveModal(); }
+    // 「休み」の予定を拾うため、その年度の初めから読む
+    function loadLeaveYearEvents() {
+      const { from } = leavePeriod(myLeaveMember(), leaveYear);
+      eventLoaders.forEach(l => l.ensureFrom(from));
+    }
 
     function renderLeaveModal() {
       const m = myLeaveMember();
@@ -2619,8 +2710,8 @@
 
     function refreshData() {
       if (unsubMembers) unsubMembers();
+      stopEventLoaders();
       if (unsubEvents) unsubEvents();
-      if (unsubSyncEvents) unsubSyncEvents();
       startListeners();
     }
 
@@ -2628,8 +2719,8 @@
 
     async function exportBackup() {
       try {
-        const membersSnap = await db.collection('kd-members').orderBy('createdAt').get();
-        const eventsSnap = await db.collection('kd-events').get();
+        const membersSnap = await db.collection('kd-members').orderBy('createdAt').get({ source: 'server' });
+        const eventsSnap = await db.collection('kd-events').get({ source: 'server' });
 
         const backup = {
           version: 1,
@@ -2738,13 +2829,24 @@
     }
 
     // ── Auto Backup ──
-    const AUTO_BACKUP_INTERVAL = 60 * 60 * 1000; // 1 hour
+    const AUTO_BACKUP_INTERVAL = 60 * 60 * 1000; // 確認の間隔（1時間）
+    const AUTO_BACKUP_EVERY = 24 * 60 * 60 * 1000; // バックアップは全端末あわせて1日1回
     const MAX_AUTO_BACKUPS = 24;
 
     async function runAutoBackup() {
       try {
-        const membersSnap = await db.collection('kd-members').orderBy('createdAt').get();
-        const eventsSnap = await db.collection('kd-events').get();
+        if (!currentMember) return;
+        // ほかの端末も含めて、直近24時間にバックアップがあれば何もしない（全部の予定を読むため）
+        const known = Number(localStorage.getItem('kd-last-auto-backup') || 0);
+        if (Date.now() - known < AUTO_BACKUP_EVERY) return;
+        const lastSnap = await db.collection('kd-autoBackups').orderBy('timestamp', 'desc').limit(1).get({ source: 'server' });
+        const last = lastSnap.docs[0]?.data().timestamp?.toMillis?.() || 0;
+        if (Date.now() - last < AUTO_BACKUP_EVERY) {
+          localStorage.setItem('kd-last-auto-backup', String(last));
+          return;
+        }
+        const membersSnap = await db.collection('kd-members').orderBy('createdAt').get({ source: 'server' });
+        const eventsSnap = await db.collection('kd-events').get({ source: 'server' });
         const backup = {
           members: membersSnap.docs.map(d => ({ id: d.id, ...d.data() })),
           events: eventsSnap.docs.map(d => {
@@ -2763,8 +2865,10 @@
           user: currentMember?.name || 'システム',
         });
 
+        localStorage.setItem('kd-last-auto-backup', String(Date.now()));
+
         // Prune old backups
-        const allSnap = await db.collection('kd-autoBackups').orderBy('timestamp', 'desc').get();
+        const allSnap = await db.collection('kd-autoBackups').orderBy('timestamp', 'desc').get({ source: 'server' });
         if (allSnap.docs.length > MAX_AUTO_BACKUPS) {
           const toDelete = allSnap.docs.slice(MAX_AUTO_BACKUPS);
           const batch = db.batch();
@@ -2783,7 +2887,7 @@
       const el = document.getElementById('auto-backup-status');
       if (!el) return;
       const now = new Date();
-      el.textContent = `最終: ${now.getHours().toString().padStart(2,'0')}:${now.getMinutes().toString().padStart(2,'0')} / 次回: 1時間後`;
+      el.textContent = `最終: ${now.getHours().toString().padStart(2,'0')}:${now.getMinutes().toString().padStart(2,'0')} / 次回: 1日後`;
     }
 
     async function loadAutoBackups() {
