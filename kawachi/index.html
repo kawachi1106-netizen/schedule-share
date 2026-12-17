@@ -509,7 +509,11 @@
   <!-- Loading Screen -->
   <div id="loading-screen" class="loading-screen">
     <div class="spinner"></div>
-    <div>読み込み中...</div>
+    <div id="loading-text">読み込み中...</div>
+    <div id="loading-actions" class="hidden" style="display:flex;gap:8px;margin-top:16px">
+      <button class="btn btn-primary btn-sm" onclick="location.reload()">読み込み直す</button>
+      <button class="btn btn-secondary btn-sm" onclick="showLoginForm('')">別の名前でログイン</button>
+    </div>
   </div>
 
   <!-- App (hidden until loaded) -->
@@ -610,9 +614,14 @@
         </div>
         <p class="login-desc">
           名前を入力してログインしてください。<br>
-          初めての方は自動的にメンバー登録されます。
+          登録済みの方は、下の一覧から自分の名前を選んでください。
         </p>
-        <div style="text-align:left; margin-top: 16px;">
+        <p id="login-message" class="login-desc hidden" style="color:#C53030;margin-top:8px"></p>
+        <div id="login-confirm" class="hidden" style="text-align:left; margin-top: 16px;">
+          <p id="login-confirm-text" class="login-desc"></p>
+          <div id="login-confirm-buttons" style="display:flex;flex-direction:column;gap:8px;margin-top:12px"></div>
+        </div>
+        <div id="login-form" style="text-align:left; margin-top: 16px;">
           <div class="form-group">
             <label class="form-label">あなたの名前</label>
             <input class="form-input" id="login-name" placeholder="例: 山田太郎" onkeydown="if(event.key==='Enter')document.getElementById('login-pass').focus()">
@@ -625,7 +634,7 @@
             <label class="form-label">登録済みメンバー</label>
             <div class="member-tags" id="login-member-tags"></div>
           </div>
-          <button class="btn btn-primary btn-full" onclick="handleLogin()">ログイン</button>
+          <button id="login-submit" class="btn btn-primary btn-full" onclick="handleLogin()">ログイン</button>
         </div>
       </div>
     </div>
@@ -945,6 +954,8 @@
 
     // ── State ──
     let members = [];
+    let membersReady = false;
+    const membersReadyWaiters = [];
     let events = {};
     let allEventsRaw = {};
     let currentMember = null;
@@ -1043,6 +1054,11 @@
           renderCalendar();
           renderMemberManageList();
           updateUserBadge();
+          // サーバーから届いた名簿だけを「読み込み済み」とする（オフライン時は空の名簿が届くため）
+          if (!snap.metadata.fromCache && !membersReady) {
+            membersReady = true;
+            membersReadyWaiters.splice(0).forEach(fn => fn());
+          }
         }, err => {
           console.error('Members listener error:', err);
           setConnStatus(false);
@@ -1141,8 +1157,9 @@
     }
 
     // ── バージョンと更新履歴（更新のたびに先頭へ追加） ──
-    const APP_VERSION = '1.6';
+    const APP_VERSION = '1.7';
     const CHANGELOG = [
+      { version: '1.7', date: '2026-12-17', items: ["自動ログインされないことがある不具合を直しました。通信が遅いときも、つながるまで待ってログインします。", "ログインし直したときに、同じ人が2人登録される不具合を直しました。登録されていない名前のときは、新しく登録する前に確認します。"] },
       { version: '1.6', date: '2026-11-04', items: ["予定を追加するときの対象メンバーを、前回選んだ人のままにできるようになりました。", "予定追加の画面で、対象メンバーの下の「次回も今回選んだメンバーで開く」にチェックを入れてください。チェックを外すと、これまでどおり自分が選ばれた状態で開きます。設定は人ごとに保存され、PCでもスマホでも同じになります。"] },
       { version: '1.5', date: '2026-10-26', items: ["アプリの更新内容を、更新後の最初の起動時に「お知らせ」で表示するようになりました。", "ヘッダーのバージョン表記（v1.5）を押すと、これまでの更新履歴をいつでも見られます。"] },
       { version: '1.4', date: '2026-10-26', items: ["起動時に表示するメンバーを、自分で設定できるようになりました。", "サイドバーで表示したい人にチェックを入れて「★ 起動時の表示に保存」を押してください。解除するとこれまでの表示に戻ります。"] },
@@ -1216,7 +1233,72 @@
       else { alert('アプリURLが設定されていません。'); }
     }
 
+    // ── 名前の照合（空白・全角半角の違いは同じ名前とみなす） ──
+    function normalizeName(name) {
+      return String(name || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+    }
+    function findMemberByName(name, list = members) {
+      const key = normalizeName(name);
+      return list.find(m => m.name === name) || list.find(m => normalizeName(m.name) === key);
+    }
+    // 「杉山」と「杉山 雄亮」のように、片方がもう片方で始まる名前
+    function findSimilarMembers(name, list = members) {
+      const key = normalizeName(name);
+      return list.filter(m => {
+        const k = normalizeName(m.name);
+        return k && (k.startsWith(key) || key.startsWith(k));
+      });
+    }
+
+    function waitMembersReady(timeoutMs) {
+      if (membersReady) return Promise.resolve(true);
+      return new Promise(resolve => {
+        const timer = setTimeout(() => resolve(false), timeoutMs);
+        membersReadyWaiters.push(() => { clearTimeout(timer); resolve(true); });
+      });
+    }
+
+    function completeLogin(member) {
+      currentMember = member;
+      viewingMember = member;
+      filterSet = buildInitialFilter(member);
+      filterInitialized = true;
+      try {
+        localStorage.setItem('kd-schedule-user', member.name);
+        localStorage.setItem('kd-schedule-user-id', member.id);
+        localStorage.setItem('kd-schedule-pass', APP_PASSCODE);
+      } catch (e) {}
+      document.getElementById('login-modal').classList.remove('open');
+      document.getElementById('app').classList.remove('hidden');
+      document.getElementById('loading-screen').classList.add('hidden');
+      renderAll();
+    }
+
+    function showLoginMessage(text) {
+      const el = document.getElementById('login-message');
+      el.textContent = text;
+      el.classList.toggle('hidden', !text);
+    }
+    function showLoginForm(message) {
+      autoLoginCancelled = true;
+      document.getElementById('loading-screen').classList.add('hidden');
+      document.getElementById('login-confirm').classList.add('hidden');
+      document.getElementById('login-form').classList.remove('hidden');
+      document.getElementById('login-modal').classList.add('open');
+      showLoginMessage(message);
+    }
+    function setLoginBusy(busy) {
+      loginBusy = busy;
+      const btn = document.getElementById('login-submit');
+      btn.disabled = busy;
+      btn.textContent = busy ? '確認中...' : 'ログイン';
+    }
+
+    let loginBusy = false;
+    let autoLoginCancelled = false;
+
     async function handleLogin() {
+      if (loginBusy) return;
       const name = document.getElementById('login-name').value.trim();
       const pass = document.getElementById('login-pass').value.trim();
       if (!name) return;
@@ -1225,23 +1307,65 @@
         return;
       }
 
-      let existing = members.find(m => m.name === name);
-      if (!existing) {
-        const ref = await db.collection('kd-members').add({
-          name, createdAt: firebase.firestore.FieldValue.serverTimestamp()
-        });
-        existing = { id: ref.id, name };
+      showLoginMessage('');
+      setLoginBusy(true);
+      try {
+        // 名簿が届く前に「未登録」と決めると二重登録になるので、届くまで待つ
+        if (!await waitMembersReady(20000)) {
+          showLoginMessage('名簿を読み込めませんでした。通信を確かめて、もう一度ログインを押してください。');
+          return;
+        }
+        const existing = findMemberByName(name);
+        if (existing) completeLogin(existing);
+        else showRegisterConfirm(name);
+      } finally {
+        setLoginBusy(false);
       }
-      currentMember = existing;
-      viewingMember = existing;
-      filterSet = buildInitialFilter(existing);
-      filterInitialized = true;
-      localStorage.setItem('kd-schedule-user', name);
-      localStorage.setItem('kd-schedule-pass', pass);
-      document.getElementById('login-modal').classList.remove('open');
-      document.getElementById('app').classList.remove('hidden');
-      document.getElementById('loading-screen').classList.add('hidden');
-      renderAll();
+    }
+
+    function showRegisterConfirm(name) {
+      const similar = findSimilarMembers(name);
+      document.getElementById('login-form').classList.add('hidden');
+      document.getElementById('login-confirm').classList.remove('hidden');
+      document.getElementById('login-confirm-text').textContent = similar.length
+        ? `「${name}」は登録されていませんが、似た名前の方がいます。あなたはどれですか？`
+        : `「${name}」は登録されていません。名前の間違いがないか確かめてください。`;
+      const box = document.getElementById('login-confirm-buttons');
+      box.innerHTML = '';
+      const addButton = (label, cls, fn) => {
+        const b = document.createElement('button');
+        b.className = 'btn btn-full ' + cls;
+        b.textContent = label;
+        b.onclick = fn;
+        box.appendChild(b);
+      };
+      similar.forEach(m => addButton(`「${m.name}」としてログイン`, 'btn-primary', () => completeLogin(getMember(m.id) || m)));
+      addButton(`「${name}」を新しく登録する`, 'btn-secondary', () => registerAndLogin(name));
+      addButton('戻る', 'btn-secondary', () => showLoginForm(''));
+    }
+
+    async function registerAndLogin(name) {
+      if (loginBusy) return;
+      setLoginBusy(true);
+      document.querySelectorAll('#login-confirm-buttons button').forEach(b => { b.disabled = true; });
+      try {
+        // 登録の直前に、サーバーの最新の名簿でもう一度確かめる
+        const snap = await db.collection('kd-members').get({ source: 'server' });
+        const latest = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        let member = findMemberByName(name, latest);
+        if (!member) {
+          const ref = await db.collection('kd-members').add({
+            name, createdAt: firebase.firestore.FieldValue.serverTimestamp()
+          });
+          member = { id: ref.id, name };
+        }
+        completeLogin(member);
+      } catch (err) {
+        console.error('Register error:', err);
+        showLoginForm('登録できませんでした。通信を確かめて、もう一度お試しください。');
+      } finally {
+        setLoginBusy(false);
+      }
     }
 
     function renderLoginMembers() {
@@ -1257,29 +1381,33 @@
     }
 
     // ── Auto Login ──
-    function tryAutoLogin() {
-      const saved = localStorage.getItem('kd-schedule-user');
-      const savedPass = localStorage.getItem('kd-schedule-pass');
-      if (saved && savedPass === APP_PASSCODE) {
-        document.getElementById('login-name').value = saved;
-        const check = setInterval(() => {
-          const existing = members.find(m => m.name === saved);
-          if (existing) {
-            clearInterval(check);
-            currentMember = existing;
-            viewingMember = existing;
-            filterSet = buildInitialFilter(existing);
-            filterInitialized = true;
-            document.getElementById('login-modal').classList.remove('open');
-            document.getElementById('app').classList.remove('hidden');
-            document.getElementById('loading-screen').classList.add('hidden');
-            renderAll();
-          }
-        }, 200);
-        setTimeout(() => clearInterval(check), 5000);
-      } else {
+    async function tryAutoLogin() {
+      let saved = '', savedId = '', savedPass = '';
+      try {
+        saved = localStorage.getItem('kd-schedule-user') || '';
+        savedId = localStorage.getItem('kd-schedule-user-id') || '';
+        savedPass = localStorage.getItem('kd-schedule-pass') || '';
+      } catch (e) {}
+      if (!saved || savedPass !== APP_PASSCODE) {
         document.getElementById('loading-screen').classList.add('hidden');
+        return;
       }
+      document.getElementById('login-name').value = saved;
+      document.getElementById('login-pass').value = savedPass;
+      document.getElementById('login-modal').classList.remove('open');
+      document.getElementById('loading-text').textContent = `「${saved}」でログインしています...`;
+      const slow = setTimeout(() => {
+        document.getElementById('loading-text').textContent = '通信に時間がかかっています。つながるとそのままログインします。';
+        document.getElementById('loading-actions').classList.remove('hidden');
+      }, 8000);
+      // 途中であきらめず、名簿が届くまで待つ
+      if (!membersReady) await new Promise(resolve => membersReadyWaiters.push(resolve));
+      clearTimeout(slow);
+      if (autoLoginCancelled || currentMember) return;
+      // 名前が変わっていても入れるよう、先に ID で探す
+      const member = getMember(savedId) || findMemberByName(saved);
+      if (member) completeLogin(member);
+      else showLoginForm(`「${saved}」が名簿に見つかりませんでした。一覧から自分の名前を選んでください。`);
     }
 
     // ── Render All ──
@@ -2051,7 +2179,7 @@
         cancelNameEdit(id);
         return;
       }
-      if (members.find(x => x.name === newName && x.id !== id)) {
+      if (findMemberByName(newName, members.filter(x => x.id !== id))) {
         alert('同じ名前のメンバーが既に存在します');
         cancelNameEdit(id);
         return;
@@ -2079,7 +2207,7 @@
     async function addMember() {
       const name = document.getElementById('new-member-name').value.trim();
       if (!name) return;
-      if (members.find(m => m.name === name)) { alert('同じ名前のメンバーが既に存在します'); return; }
+      if (findMemberByName(name)) { alert('同じ名前のメンバーが既に存在します'); return; }
       try {
         await db.collection('kd-members').add({
           name, createdAt: firebase.firestore.FieldValue.serverTimestamp()
@@ -2740,7 +2868,7 @@
 
     // ── Init ──
     startListeners();
-    setTimeout(tryAutoLogin, 500);
+    tryAutoLogin();
   </script>
 </body>
 </html>
