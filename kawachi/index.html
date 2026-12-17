@@ -416,6 +416,17 @@
     .keep-members-row { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; color: var(--text-secondary); cursor: pointer; }
     .startup-view-info { font-size: 11px; color: var(--text-muted); margin-top: 4px; line-height: 1.5; }
     .startup-view-info a { color: var(--accent); cursor: pointer; text-decoration: underline; margin-left: 4px; }
+    /* ── 年休 ── */
+    .leave-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--border-light); font-size: 13px; }
+    .leave-side { padding: 8px 10px; border-radius: 8px; background: var(--border-light); font-size: 12px; color: var(--text-secondary); margin-top: 6px; cursor: pointer; line-height: 1.5; }
+    .leave-side b { font-size: 14px; color: var(--text-primary); }
+    .leave-big { text-align: center; padding: 12px; border-radius: 12px; background: #E6F9EF; margin-bottom: 12px; }
+    .leave-big b { font-size: 30px; color: #276749; }
+    .leave-big.over { background: var(--danger-bg); }
+    .leave-big.over b { color: var(--danger); }
+    .leave-note { font-size: 12px; color: var(--text-dim); line-height: 1.6; }
+    .leave-h { font-size: 13px; font-weight: 700; margin: 16px 0 6px; }
+    .leave-btn { border: 1px solid var(--border); background: var(--surface); border-radius: 7px; padding: 5px 9px; font-size: 12px; font-family: inherit; cursor: pointer; color: var(--text-secondary); }
     .history-details { font-size: 11px; color: var(--text-secondary); margin-top: 3px; line-height: 1.6; }
     .log-load-more { text-align: center; margin-top: 8px; }
 
@@ -546,6 +557,8 @@
           </button>
         </div>
         <div id="member-list" class="member-list"></div>
+        <div id="leave-summary"></div>
+        <button class="sidebar-add-btn" style="width:100%;justify-content:center;margin-top:8px" onclick="openLeaveModal();toggleSidebar()">🌴 年休の残日数・設定</button>
         <div style="display:flex;gap:6px;margin-top:8px;margin-bottom:4px;">
           <button class="sidebar-add-btn" style="flex:1;justify-content:center" onclick="filterAll()">全表示</button>
           <button class="sidebar-add-btn" style="flex:1;justify-content:center" onclick="filterNone()">全非表示</button>
@@ -772,6 +785,19 @@
         </div>
         <div id="member-manage-list"></div>
       </div>
+    </div>
+  </div>
+
+  <!-- 年休 Modal -->
+  <div id="leave-modal" class="modal-overlay" onclick="closeLeaveModal()">
+    <div class="modal wide" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h3>🌴 年休</h3>
+        <button class="icon-btn" onclick="closeLeaveModal()">
+          <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 4L14 14M14 4L4 14"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="leave-body"></div>
     </div>
   </div>
 
@@ -1157,8 +1183,9 @@
     }
 
     // ── バージョンと更新履歴（更新のたびに先頭へ追加） ──
-    const APP_VERSION = '1.7';
+    const APP_VERSION = '1.8';
     const CHANGELOG = [
+      { version: '1.8', date: '2026-12-17', items: ["自分の年休の残日数を見られるようになりました。左のメニューの「🌴 年休の残日数・設定」を押してください。", "年休の上限日数と、集計を始める月日は、同じ画面の「設定」で入力できます。表示されるのは、ログインしている本人の分だけです。", "予定表の「休み」を、有休・半休・有休以外に分けられます。有休にした日は、自分の画面のカレンダーに「有休」と出ます。"] },
       { version: '1.7', date: '2026-12-17', items: ["自動ログインされないことがある不具合を直しました。通信が遅いときも、つながるまで待ってログインします。", "ログインし直したときに、同じ人が2人登録される不具合を直しました。登録されていない名前のときは、新しく登録する前に確認します。"] },
       { version: '1.6', date: '2026-11-04', items: ["予定を追加するときの対象メンバーを、前回選んだ人のままにできるようになりました。", "予定追加の画面で、対象メンバーの下の「次回も今回選んだメンバーで開く」にチェックを入れてください。チェックを外すと、これまでどおり自分が選ばれた状態で開きます。設定は人ごとに保存され、PCでもスマホでも同じになります。"] },
       { version: '1.5', date: '2026-10-26', items: ["アプリの更新内容を、更新後の最初の起動時に「お知らせ」で表示するようになりました。", "ヘッダーのバージョン表記（v1.5）を押すと、これまでの更新履歴をいつでも見られます。"] },
@@ -1458,6 +1485,8 @@
         container.innerHTML = '<p class="empty-msg">メンバーがいません</p>';
       }
       renderStartupViewInfo();
+      renderLeaveSummary();
+      if (document.getElementById('leave-modal').classList.contains('open')) renderLeaveModal();
     }
 
     // ── 起動時の表示（個人設定） ──
@@ -1642,7 +1671,7 @@
             if (item) {
               const span = item.colEnd - item.colStart + 1;
               const c = getMemberColor(item.ev.memberId);
-              const label = item.ev.customer || item.ev.title || '予定';
+              const label = item.ev.customer || leaveTitle(item.ev) || '予定';
               let cls = 'cont-both';
               if (!item.isStart && !item.isEnd) cls = 'cont-mid';
               else if (!item.isStart) cls = 'cont-end';
@@ -1662,7 +1691,7 @@
           });
           singleEvents.forEach(ev => {
             const c = getMemberColor(ev.memberId);
-            const label = ev.customer || ev.title || '予定';
+            const label = ev.customer || leaveTitle(ev) || '予定';
             html += `<div class="event-chip" style="background:${c.bg};color:${c.text};border-left-color:${c.border}" oncontextmenu="showCtxMenu(event,'${dateStr}','${ev.id}')">${label}</div>`;
           });
           html += '</div></div>';
@@ -1769,7 +1798,7 @@
             <div class="event-card" style="background:${c.bg};border-left-color:${c.border}${isSynced ? ';opacity:0.8' : ''}">
               <div class="event-card-header">
                 <div>
-                  <div class="event-card-title" style="color:${c.text}">${isSynced ? '🔗 ' : ''}${ev.customer ? ev.customer + " / " + (ev.title || 'その他') : (ev.title || '予定')}</div>
+                  <div class="event-card-title" style="color:${c.text}">${isSynced ? '🔗 ' : ''}${ev.customer ? ev.customer + " / " + (ev.title || 'その他') : (leaveTitle(ev) || '予定')}</div>
                   <div class="event-card-info">🕐 ${ev.allDay ? '終日' : ev.startTime + ' ～ ' + ev.endTime}${(ev.dateStart && ev.dateEnd && ev.dateStart !== ev.dateEnd) ? ' 📅 ' + ev.dateStart + '～' + ev.dateEnd : ''}</div>
                   <div class="event-card-info">👤 ${member?.name || '不明'}${isSynced ? ' <span style="font-size:10px;color:var(--accent)">（ダイヘン）</span>' : ''}</div>
                   ${ev.memo ? `<div class="event-card-info" style="margin-top:4px">📝 ${ev.memo}</div>` : ''}
@@ -2236,6 +2265,164 @@
     }
 
     // ── Edit Log ──
+    // ── 年休（v1.8〜） ──
+    // メンバーの leave 欄に保存する: { start: '01-01', limits: { '2026': 20 }, days: { '2026-01-17': 1 } }
+    // days の値は 1=有休 / 0.5=半休 / 0=有休以外（代休など）
+    let leaveYear = null;
+
+    // 表示・設定できるのは、ログインしている本人の分だけ
+    function myLeaveMember() { return currentMember ? getMember(currentMember.id) : null; }
+
+    function leaveStart(m) {
+      return /^\d{2}-\d{2}$/.test(m?.leave?.start || '') ? m.leave.start : '01-01';
+    }
+    // その日が入る年度（集計の開始月日より前なら前の年度）
+    function leaveYearOf(m, dateStr) {
+      const y = Number(dateStr.slice(0, 4));
+      return dateStr.slice(5) >= leaveStart(m) ? y : y - 1;
+    }
+    function leavePeriod(m, year) {
+      const p = parseDate(`${year + 1}-${leaveStart(m)}`);
+      const e = new Date(p.year, p.month, p.day - 1);
+      return { from: `${year}-${leaveStart(m)}`, to: formatDate(e.getFullYear(), e.getMonth(), e.getDate()) };
+    }
+    function calcLeave(m, year) {
+      const { from, to } = leavePeriod(m, year);
+      const limit = m?.leave?.limits?.[year];
+      const today = todayStr();
+      const list = Object.entries(m?.leave?.days || {})
+        .filter(([d]) => d >= from && d <= to)
+        .sort((a, b) => a[0].localeCompare(b[0]));
+      let taken = 0, planned = 0;
+      list.forEach(([d, v]) => { if (d <= today) taken += v; else planned += v; });
+      return { from, to, limit, list, taken, planned, remain: typeof limit === 'number' ? limit - taken - planned : null };
+    }
+    // 「休み」の予定を、年休の登録に合わせて「有休」「半休」と表示する
+    function leaveTitle(ev) {
+      if (ev.title !== '休み' || ev.memberId !== currentMember?.id || (ev.dateEnd && ev.dateEnd !== ev.dateStart)) return ev.title;
+      const v = getMember(ev.memberId)?.leave?.days?.[ev.dateStart];
+      return v === 1 ? '有休' : v === 0.5 ? '半休' : ev.title;
+    }
+    // 期間内の「休み」の予定のうち、有休かどうかをまだ決めていない日
+    function undecidedLeaveDays(m, from, to) {
+      const merged = mergeEvents().events;
+      return Object.keys(merged).filter(d => d >= from && d <= to
+        && merged[d].some(ev => ev.memberId === m.id && ev.title === '休み')
+        && m.leave?.days?.[d] === undefined).sort();
+    }
+    function leaveDateLabel(d) {
+      const p = parseDate(d);
+      return `${p.year}/${p.month + 1}/${p.day}（${'日月火水木金土'[new Date(p.year, p.month, p.day).getDay()]}）`;
+    }
+
+    function renderLeaveSummary() {
+      const box = document.getElementById('leave-summary');
+      const m = myLeaveMember();
+      if (!m?.leave?.limits) { box.innerHTML = ''; return; }
+      const r = calcLeave(m, leaveYearOf(m, todayStr()));
+      const body = r.remain === null ? '上限日数が未入力です' : `残り <b>${r.remain}日</b>（${r.limit}日中 ${r.taken}日取得${r.planned ? `・予定${r.planned}日` : ''}）`;
+      box.innerHTML = `<div class="leave-side" onclick="openLeaveModal();toggleSidebar()">🌴 あなたの年休<br>${body}</div>`;
+    }
+
+    function openLeaveModal() {
+      const m = myLeaveMember();
+      if (!m) return;
+      leaveYear = leaveYearOf(m, todayStr());
+      renderLeaveModal();
+      document.getElementById('leave-modal').classList.add('open');
+    }
+    function closeLeaveModal() {
+      document.getElementById('leave-modal').classList.remove('open');
+    }
+    function moveLeaveYear(n) { leaveYear += n; renderLeaveModal(); }
+
+    function renderLeaveModal() {
+      const m = myLeaveMember();
+      if (!m) { closeLeaveModal(); return; }
+      const r = calcLeave(m, leaveYear);
+      const used = r.taken + r.planned;
+      const kind = { 1: '有休', 0.5: '半休', 0: '有休以外' };
+      const undecided = undecidedLeaveDays(m, r.from, r.to);
+      const [sm, sd] = leaveStart(m).split('-').map(Number);
+      const opts = (n, sel) => Array.from({ length: n }, (_, i) => `<option value="${i + 1}" ${i + 1 === sel ? 'selected' : ''}>${i + 1}</option>`).join('');
+      document.getElementById('leave-body').innerHTML = `
+        <div style="text-align:center;font-weight:700">${escHtml(m.name)}さん</div>
+        <div class="leave-row" style="border:none;margin:6px 0">
+          <button class="leave-btn" onclick="moveLeaveYear(-1)">◀ 前の年</button>
+          <span style="text-align:center"><strong>${leaveYear}年</strong><br><span class="leave-note">${r.from.replace(/-/g, '/')}〜${r.to.replace(/-/g, '/')}</span></span>
+          <button class="leave-btn" onclick="moveLeaveYear(1)">次の年 ▶</button>
+        </div>
+        <div class="leave-big ${r.remain !== null && r.remain < 0 ? 'over' : ''}">
+          ${r.remain === null ? '<div class="leave-note">下の「設定」で上限日数を入力すると、残日数が出ます。</div>' : `<div class="leave-note">残り</div><b id="leave-remain">${r.remain}日</b>`}
+          <div class="leave-note">取得 ${r.taken}日${r.planned ? `・これからの予定 ${r.planned}日` : ''}${r.remain === null ? '' : `（上限 ${r.limit}日）`}${r.remain !== null && r.remain < 0 ? '<br>上限を超えています' : ''}</div>
+          <div class="leave-note">年5日の取得：${r.taken >= 5 ? '達成' : `あと${5 - r.taken}日`}</div>
+        </div>
+
+        <div class="leave-h">設定</div>
+        <div class="leave-row">
+          <span>${leaveYear}年の上限日数<br><span class="leave-note">前年からの繰り越しも含めた日数</span></span>
+          <span><input class="form-input" id="leave-limit" type="number" inputmode="decimal" min="0" max="60" step="0.5" style="width:84px;display:inline-block;margin:0" value="${r.limit ?? ''}" onchange="saveLeaveLimit(this.value)"> 日</span>
+        </div>
+        <div class="leave-row">
+          <span>集計を始める月日</span>
+          <span><select class="leave-btn" id="leave-sm" onchange="saveLeaveStart()">${opts(12, sm)}</select> 月 <select class="leave-btn" id="leave-sd" onchange="saveLeaveStart()">${opts(28, sd)}</select> 日</span>
+        </div>
+
+        ${undecided.length ? `<div class="leave-h">予定表の「休み」で、種類が決まっていない日</div>` + undecided.map(d => `
+          <div class="leave-row"><span>${leaveDateLabel(d)}</span><span style="white-space:nowrap">
+            <button class="leave-btn" onclick="setLeaveDay('${d}',1)">有休</button>
+            <button class="leave-btn" onclick="setLeaveDay('${d}',0.5)">半休</button>
+            <button class="leave-btn" onclick="setLeaveDay('${d}',0)">有休以外</button></span></div>`).join('') : ''}
+
+        <div class="leave-h">登録した日</div>
+        <div style="display:flex;gap:6px;margin-bottom:6px">
+          <input class="form-input" type="date" id="leave-new-date" style="flex:1;margin:0">
+          <button class="leave-btn" onclick="addLeaveDay(1)">有休を追加</button>
+          <button class="leave-btn" onclick="addLeaveDay(0.5)">半休を追加</button>
+        </div>
+        ${r.list.length ? r.list.map(([d, v]) => `
+          <div class="leave-row"><span style="${v ? '' : 'color:var(--text-muted)'}">${leaveDateLabel(d)}　${kind[v] ?? v + '日'}${d > todayStr() ? '（予定）' : ''}</span>
+            <button class="leave-btn" onclick="setLeaveDay('${d}',null)">取り消す</button></div>`).join('') : '<p class="empty-msg">まだ登録がありません</p>'}
+      `;
+    }
+
+    async function saveLeave(path, value) {
+      const m = myLeaveMember();
+      try {
+        await db.collection('kd-members').doc(m.id).update(new firebase.firestore.FieldPath('leave', ...path),
+          value === null ? firebase.firestore.FieldValue.delete() : value);
+        // 操作記録は全員が見られるので、日数や日付は書かない
+        await writeLog('member', `${m.name}が自分の年休の登録を変更`);
+      } catch (err) {
+        alert('保存できませんでした: ' + err.message);
+        renderLeaveModal();
+      }
+    }
+    function saveLeaveLimit(text) {
+      const t = String(text).trim();
+      const v = t === '' ? null : Number(t);
+      if (v !== null && (!Number.isFinite(v) || v < 0 || v > 60 || v * 2 % 1)) {
+        alert('上限日数は、0〜60の数字で入力してください（0.5日単位）');
+        renderLeaveModal();
+        return;
+      }
+      return saveLeave(['limits', String(leaveYear)], v);
+    }
+    function saveLeaveStart() {
+      const p = id => document.getElementById(id).value.padStart(2, '0');
+      const v = `${p('leave-sm')}-${p('leave-sd')}`;
+      return saveLeave(['start'], v);
+    }
+    function setLeaveDay(d, v) {
+      return saveLeave(['days', d], v);
+    }
+    function addLeaveDay(v) {
+      const d = document.getElementById('leave-new-date').value;
+      if (!d) { alert('日付を選んでください'); return; }
+      leaveYear = leaveYearOf(myLeaveMember(), d);
+      return setLeaveDay(d, v);
+    }
+
     async function writeLog(type, message, date, extra) {
       try {
         await db.collection('kd-logs').add({
